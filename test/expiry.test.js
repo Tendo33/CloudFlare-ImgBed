@@ -679,7 +679,7 @@ describe('file expiry', () => {
     describe('management', () => {
         async function metadataRoute(usingKV = false) {
             const fixture = await managementFixture();
-            const db = usingKV ? createDatabaseAdapter({ img_url: fixture.db }) : fixture.db;
+            const db = createDatabaseAdapter({ img_url: fixture.db });
             if (usingKV) {
                 const seed = fixture.seed;
                 fixture.seed = async files => {
@@ -833,7 +833,6 @@ describe('file expiry', () => {
                 ...helpers,
                 getDatabase: env => { seen.push(env.SERVER_RUNTIME); return { expiry: { requestsPerFile: 3, list: async () => [] } }; },
                 fetchUploadConfig: async () => ({ fileExpiry: enabledConfig() }),
-                batchRemoveFilesFromIndex: async () => ({ success: true }),
                 deleteStoredFile: async () => {},
                 ...overrides,
             });
@@ -848,6 +847,7 @@ describe('file expiry', () => {
                 const { onRequest: rootMiddleware } = await import('../functions/_middleware.js');
                 const tasks = [];
                 const context = {
+                    request: new Request('https://test/api/manage/list'),
                     env: { SERVER_RUNTIME: 'node' }, data,
                     waitUntil: promise => tasks.push(promise),
                     next: async () => { service.maybeCleanupExpiredFiles(context); return new Response('ok'); },
@@ -859,9 +859,18 @@ describe('file expiry', () => {
         }
 
         it('uses the same UTC cron schedule as the Worker trigger', async () => {
-            const { getNextCronDelayMs } = await import('../deploy/server/maintenance.js');
-            assert.equal(getNextCronDelayMs('*/30 * * * *', new Date('2026-01-01T00:00:00.000Z')), 30 * 60 * 1000);
-            assert.equal(getNextCronDelayMs('0 0 * * *', new Date('2026-01-01T12:00:00.000Z')), 12 * 60 * 60 * 1000);
+            const { startMaintenanceTimer } = await import('../deploy/server/maintenance.js');
+            const now = () => new Date('2026-01-01T00:00:00Z');
+            const delays = [];
+            const schedule = (fn, ms) => delays.push([fn, ms]);
+            for (const cronExpression of ['0 0 * * 1', '0 0 * * 7', '0 0 * * MON', '0 0 29 2 *']) {
+                startMaintenanceTimer({ cronExpression, now, schedule });
+            }
+            assert.deepEqual(delays.slice(0, 3).map(([, ms]) => ms / 86_400_000), [3, 2, 4]);
+            assert.equal(delays[3][1], 2_147_483_647);
+            delays[3][0]();
+            assert.equal(delays[4][1], 2_147_483_647);
+            assert.equal(startMaintenanceTimer({ cronExpression: '0 0 31 2 *', now, schedule }), null);
         });
 
         it('runs the Docker timer through the node background entry', async () => {
@@ -875,6 +884,7 @@ describe('file expiry', () => {
                 },
                 createEnv: () => ({ marker: 'docker-env', SERVER_RUNTIME: 'pages' }),
                 cronExpression: '*/10 * * * *',
+                intervalMinutes: '90',
                 now: () => new Date('2026-01-01T00:00:00.000Z'),
                 schedule: (fn, ms) => { scheduled.push([fn, ms]); },
             });
@@ -882,7 +892,19 @@ describe('file expiry', () => {
             await scheduled[0][0]();
             await runOnce();
             assert.deepEqual(calls, [['docker-env', 'node', 100], ['docker-env', 'node', 100]]);
-            assert.equal(startMaintenanceTimer({ cronExpression: 'off', schedule: () => assert.fail('disabled') }), null);
+            const schedule = () => assert.fail('disabled');
+            assert.equal(startMaintenanceTimer({ cronExpression: 'off', intervalMinutes: '90', schedule }), null);
+            assert.equal(startMaintenanceTimer({ intervalMinutes: '0', schedule }), null);
+            startMaintenanceTimer({ intervalMinutes: '90', schedule: (fn, ms) => scheduled.push([fn, ms]) });
+            assert.equal(scheduled.at(-1)[1], 90 * 60_000);
+            for (const env of [{}, { cronExpression: '', intervalMinutes: '' }]) {
+                startMaintenanceTimer({
+                    ...env,
+                    now: () => new Date('2026-01-01T00:07:00Z'),
+                    schedule: (fn, ms) => scheduled.push([fn, ms]),
+                });
+                assert.equal(scheduled.at(-1)[1], 23 * 60_000);
+            }
         });
     });
 });

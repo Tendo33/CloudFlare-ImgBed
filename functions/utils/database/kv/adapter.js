@@ -6,8 +6,10 @@ import { extractDirectory, queryIndexFiles } from '../queryIndexFiles.js';
 import {
     normalizeChannel, incrementStat, createUploadTrendAccumulator, addUploadTrendPoint, finalizeUploadTrend
 } from '../uploadTrend.js';
-import { META_KEY, listRecords, newestFirst } from './snapshot.js';
+import { META_KEY, listRecords, mapLimited, newestFirst, readUsage } from './snapshot.js';
 import { KVFileIndex } from './fileIndex.js';
+
+const INITIAL_USAGE_KEY = 'manage@index@initialUsage';
 
 export class KVAdapter {
     #kv;
@@ -19,12 +21,18 @@ export class KVAdapter {
     }
 
     type = 'kv';
+    storesChunkData = true;
     metadataLimit = 1024;
     deleteBatchSize = 20;
 
     // 未完成的分块保留一小时，供合并阶段重试。
     putUploadChunk(key, data, metadata) {
         return this.put(key, data, { metadata, expirationTtl: 3600 });
+    }
+
+    async deleteUploadChunks(keys) {
+        // 大批量删除会耗尽单次请求的 KV 操作额度，剩余分块由一小时的 TTL 回收。
+        await mapLimited(keys.slice(0, 500), key => this.delete(key));
     }
 
     async queryFiles(options = {}) {
@@ -44,16 +52,24 @@ export class KVAdapter {
     async getFileStats(options = {}) {
         const result = await this.index.merge();
         let index = result.index;
-        if (result.more) {
-            const files = await listRecords(this);
-            files.sort(newestFirst);
-            index = { files, totalCount: files.length, lastUpdated: Date.now() };
-        } else if (!result.success) {
+        if (!result.success) {
+            // 上传后，索引清单、分块和操作日志可能先后可见。回查文件记录只用于本次统计，不覆盖索引。
             const { totalCount, lastUpdated } = result.metadata || {};
-            if (Number.isSafeInteger(totalCount) && totalCount > 0) {
-                return { success: true, partial: true, totalFiles: totalCount, lastUpdated };
+            let files;
+            try {
+                files = await listRecords(this);
+            } catch (error) {
+                console.error('Failed to list file records for statistics:', error);
             }
-            return { success: false, error: 'Index unavailable' };
+            // 索引读取异常时，不能用空列表把已知的文件总数覆盖为 0。
+            if (!files || (!files.length && !result.more && !result.conflict)) {
+                if (!options.trendOnly && Number.isSafeInteger(totalCount) && totalCount > 0) {
+                    return { success: true, partial: true, totalFiles: totalCount, lastUpdated };
+                }
+                return { success: false, error: 'Index unavailable' };
+            }
+            files.sort(newestFirst);
+            index = { files, totalCount: files.length, lastUpdated: lastUpdated ?? Date.now() };
         }
         const publicRecord = file => file && { id: file.id, metadata: stripSensitiveMetadata(file.metadata) };
         // 统计各渠道文件数量
@@ -64,9 +80,11 @@ export class KVAdapter {
 
         index.files.forEach(file => {
             const metadata = file.metadata || {};
+            const channel = normalizeChannel(metadata.Channel);
+            addUploadTrendPoint(uploadTrend, metadata, channel);
+            if (options.trendOnly) return;
 
             // 渠道统计
-            const channel = normalizeChannel(metadata.Channel);
             incrementStat(channelStats, channel);
 
             // 目录统计
@@ -80,9 +98,8 @@ export class KVAdapter {
                 listType = 'Block';
             }
             incrementStat(typeStats, listType);
-
-            addUploadTrendPoint(uploadTrend, metadata, channel);
         });
+        if (options.trendOnly) return { success: true, uploadTrend: finalizeUploadTrend(uploadTrend) };
 
         return {
             success: true,
@@ -98,11 +115,14 @@ export class KVAdapter {
     }
 
     async getFileMeta({ refresh = false } = {}) {
+        let meta = JSON.parse(await this.get(META_KEY));
         if (refresh) {
-            const result = await this.index.rebuild();
-            return result.success ? { success: true, ...result.metadata } : result;
+            const usage = await readUsage(this, meta);
+            // 首次启用容量限制时可能还没有索引，供后续上传检查阈值。正常索引建立后优先使用其统计。
+            if (!meta) await this.put(INITIAL_USAGE_KEY, JSON.stringify(usage));
+            return { success: true, ...usage };
         }
-        const meta = JSON.parse(await this.get(META_KEY));
+        if (!meta) meta = JSON.parse(await this.get(INITIAL_USAGE_KEY));
         if (!meta) return { success: false, error: 'Index unavailable' };
         const { totalCount, totalSizeMB, channelStats, lastUpdated } = meta;
         return { success: true, totalCount, totalSizeMB, channelStats, lastUpdated };
@@ -140,7 +160,7 @@ export class KVAdapter {
     // 先写新标记，再保存文件。记录写入失败时，清理任务可以识别多余的标记。
     async put(key, value, options = {}) {
         const expiresAt = key.startsWith('manage@') ? null : getExpiresAt(options.metadata);
-        if (expiresAt !== null) {
+        if (expiresAt !== null && expiresAt !== options.previousExpiresAt) {
             await this.#kv.put(buildExpiryMarkerKey(expiresAt, key), '');
         }
         const { previousExpiresAt, ...storageOptions } = options;
@@ -149,6 +169,32 @@ export class KVAdapter {
             await this.expiry.removeMarker(buildExpiryMarkerKey(previousExpiresAt, key));
         }
         return result;
+    }
+
+    async updateFileMetadata(fileId, record, metadata) {
+        await this.put(fileId, record.value, { metadata, previousExpiresAt: getExpiresAt(record.metadata) });
+        return true;
+    }
+
+    async updateUploadLabel(fileId, metadata, label, savedAt) {
+        // Workers KV 同一个键每秒只能写一次。只在审核完成得较快且确实要改标签时等待。
+        const delay = savedAt + 1000 - Date.now();
+        if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+        try {
+            const current = await this.getWithMetadata(fileId);
+            if (current?.metadata?.TimeStamp !== metadata.TimeStamp || current.metadata.Label !== metadata.Label) return false;
+            // 到期时间未变，不重复写入清理标记。
+            await this.#kv.put(fileId, current.value, { metadata: { ...current.metadata, Label: label } });
+            return true;
+        } catch (error) {
+            // 审核写回失败会跳过上传收尾。核对原记录后，只补记 KV 实际保存的版本。
+            const saved = await this.getWithMetadata(fileId).catch(() => null);
+            if (saved?.metadata && Object.entries(metadata).every(([key, value]) =>
+                key === 'Label' || JSON.stringify(saved.metadata[key]) === JSON.stringify(value))) {
+                await this.index.recordBatch('batch_add', { files: [{ fileId, metadata: saved.metadata }] });
+            }
+            throw error;
+        }
     }
 
     get(key, options = {}) {
@@ -173,8 +219,18 @@ export class KVAdapter {
         if (expiresAt !== null) await this.expiry.removeMarker(buildExpiryMarkerKey(expiresAt, fileId));
     }
 
-    async moveFile(fileId, newFileId, value, metadata) {
-        await this.put(newFileId, value, { metadata });
+    async removeFileRecord(fileId, record, { ifUnchanged = false } = {}) {
+        // KV 不支持条件删除，强制清理元数据前额外核对版本。
+        if (ifUnchanged) {
+            const current = await this.getWithMetadata(fileId);
+            if (current?.value !== record.value || JSON.stringify(current.metadata) !== JSON.stringify(record.metadata)) return false;
+        }
+        await this.deleteFile(fileId, record.metadata);
+        return true;
+    }
+
+    async moveFile(fileId, newFileId, record, metadata) {
+        await this.put(newFileId, record.value, { metadata });
         try {
             await this.deleteFile(fileId, metadata);
             return true;
